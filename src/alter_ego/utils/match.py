@@ -61,6 +61,8 @@ EMOJI_IDS: dict[str, int] = {
     "NagisaShingetsu": 1579211757535371617,
     "KotokoUtsugi": 1579211747976552530,
     "MonacaTowa": 1579211729743778013,
+    "ShuichiSaihara": 1579215595977834646,
+    "AkaneOwari": 1579215931228430529
 }
 
 
@@ -88,7 +90,6 @@ CATEGORIES: dict[str, list[Character]] = {
         C("Sayaka Maizono", "SayakaMaizono"),
         C("Aoi Asahina", "AoiAsahina"),
         C("Toko Fukawa", "TokoFukawa"),
-        C("Genocide Jack"),
         C("Mondo Owada", "MondoOwada"),
         C("Kiyotaka Ishimaru", "KiyotakaIshimaru"),
         C("Hifumi Yamada", "HifumiYamada"),
@@ -111,16 +112,15 @@ CATEGORIES: dict[str, list[Character]] = {
         C("Mikan Tsumiki", "MikanTsumiki"),
         C("Ibuki Mioda", "IbukiMioda"),
         C("Teruteru Hanamura", "TeruteruHanamura"),
-        C("Akane Owari"),
+        C("Akane Owari", "AkaneOwari"),
         C("Nekomaru Nidai", "NekomaruNidai"),
         C("Gundham Tanaka", "GundhamTanaka"),
         C("Kazuichi Soda", "KazuichiSoda"),
         C("Sonia Nevermind", "SoniaNevermind"),
         C("Ultimate Imposter", "ByakuyaTogamiFat"),
-        C("Izuru Kamukura"),
     ],
     "Danganronpa V3": [
-        C("Shuichi Saihara"),
+        C("Shuichi Saihara", "ShuichiSaihara"),
         C("Kaede Akamatsu", "KaedeAkamatsu"),
         C("Kokichi Ouma", "KokichiOma"),
         C("Maki Harukawa", "MakiHarukawa"),
