@@ -30,7 +30,7 @@ token = os.getenv("TOKEN", "xxx")
 command_prefix = os.getenv("COMMAND_PREFIX", ";")
 presence = os.getenv("PRESENCE", "I'm Happy to help")
 database_url = os.getenv("DATABASE_URL", "sqlite://data/alterego.sqlite3")
-reloading = os.getenv("RELOAD", "true").lower() in ("1", "true", "yes", "on")
+reloading = os.getenv("RELOAD", "false").lower() in ("1", "true", "yes", "on")
 EXTENSIONS_PATH = Path("./src/alter_ego/extensions")
 
 
