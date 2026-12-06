@@ -13,6 +13,7 @@ from alter_ego.models import HostSession, Participant
 from alter_ego.utils.match import (
     CATEGORIES,
     EXTRA_SLOTS,
+    Character,
     find_uid,
     is_ephemeral,
     load_panel,
@@ -37,15 +38,15 @@ class CategorySelect(discord.ui.Select):
         self,
         message_id: int,
         category: str,
-        names: list[str],
+        names: list[Character],
         extra: bool,
         uid: str,
         taken: set[str],
     ) -> None:
         options = [
-            discord.SelectOption(label=n, value=n)
-            for n in names
-            if norm(n) not in taken
+            discord.SelectOption(label=c.name, value=c.name, emoji=c.emoji)
+            for c in names
+            if norm(c.name) not in taken
         ]
         disabled = not options
         if disabled:
