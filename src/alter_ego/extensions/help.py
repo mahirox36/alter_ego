@@ -1,10 +1,9 @@
 import logging
 import time
 
-import discord
 from discord.ext import commands
 
-from alter_ego.embeds import Info
+from alter_ego.utils.embeds import Info
 
 logger = logging.getLogger(__name__)
 

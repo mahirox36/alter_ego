@@ -19,8 +19,9 @@ from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
 from rich.table import Table
+from tortoise import Tortoise
 
-from alter_ego.embeds import Error
+from alter_ego.utils.embeds import Error
 
 load_dotenv()
 
@@ -28,9 +29,7 @@ logger_level = os.getenv("LOGGER_LEVEL", "info")
 token = os.getenv("TOKEN", "xxx")
 command_prefix = os.getenv("COMMAND_PREFIX", ";")
 presence = os.getenv("PRESENCE", "I'm Happy to help")
-database_url = os.getenv(
-    "DATABASE_URL", "postgres://username:password@localhost:5555/alterego"
-)
+database_url = os.getenv("DATABASE_URL", "sqlite://data/alterego.sqlite3")
 reloading = os.getenv("RELOAD", "true").lower() in ("1", "true", "yes", "on")
 EXTENSIONS_PATH = Path("./src/alter_ego/extensions")
 
@@ -132,6 +131,8 @@ class DiscordBot(commands.Bot):
         if self._watch_task:
             self._watch_task.cancel()
 
+        await Tortoise.close_connections()
+
         self._cleanup_done.set()
         self.logger.info("Cleanup completed")
 
@@ -170,8 +171,16 @@ class DiscordBot(commands.Bot):
 
     async def setup_hook(self, get: bool = False):
         """Load all extension modules with executable-aware path handling."""
-        self.logger.info("Starting extension loading process")
+        self.logger.info("Starting database loading process")
+        os.makedirs("data", exist_ok=True)
+        await Tortoise.init(
+            db_url=database_url,
+            modules={"models": ["alter_ego.models"]},
+        )
+        await Tortoise.generate_schemas(safe=True)
+        self.logger.info("Connected to database")
 
+        self.logger.info("Starting extension loading process")
         try:
             self.logger.debug(f"Using extensions path: {EXTENSIONS_PATH.resolve()}")
 
@@ -181,7 +190,6 @@ class DiscordBot(commands.Bot):
                 )
                 return
 
-            # Modify the import path to include our extensions directory
             if str(EXTENSIONS_PATH.parent) not in sys.path:
                 sys.path.insert(0, str(EXTENSIONS_PATH.parent))
                 self.logger.debug(f"Added to sys.path: {EXTENSIONS_PATH.parent}")
@@ -194,13 +202,11 @@ class DiscordBot(commands.Bot):
                     "." in extension.stem,
                 ]
 
-                # Skip if any condition is met
                 if any(skip_conditions):
                     self.logger.debug(f"Skipping {extension.stem}")
                     continue
 
                 try:
-                    # Construct module name relative to the classes directory
                     rel_path = extension.relative_to(EXTENSIONS_PATH.parent)
                     ext_name = (
                         str(rel_path.with_suffix(""))
@@ -313,7 +319,6 @@ class DiscordBot(commands.Bot):
                 embed=Error(str(error), title="An unexpected error occurred")
             )
 
-        # Send detailed traceback to the bot owner
         tb_str = traceback.format_exception(type(error), error, error.__traceback__)
         error_details = "".join(tb_str)
 

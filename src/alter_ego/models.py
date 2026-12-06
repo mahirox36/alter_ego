@@ -1,0 +1,35 @@
+from tortoise import fields
+from tortoise.models import Model
+
+
+class HostSession(Model):
+    message_id = fields.BigIntField(primary_key=True, generated=False)
+    channel_id = fields.BigIntField()
+    guild_id = fields.BigIntField(null=True)
+    host_id = fields.BigIntField()
+    players = fields.SmallIntField()
+    start_ts = fields.BigIntField()
+    last_ping = fields.BigIntField(default=0)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    participants: fields.ReverseRelation["Participant"]
+
+    class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
+        table = "host_sessions"
+
+
+class Participant(Model):
+    id = fields.IntField(primary_key=True)
+    session: fields.ForeignKeyRelation[HostSession] = fields.ForeignKeyField(
+        "models.HostSession", related_name="participants", on_delete=fields.CASCADE
+    )
+    user_id = fields.BigIntField()  # Discord ID
+    uid = fields.CharField(max_length=9)  # in-game UID
+    name = fields.CharField(max_length=50)  # character
+    name_key = fields.CharField(max_length=50)  # normalized, for duplicate checks
+    is_extra = fields.BooleanField(default=False)
+    joined_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
+        table = "host_participants"
+        unique_together = (("session", "user_id"), ("session", "name_key"))

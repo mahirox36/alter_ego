@@ -3,7 +3,7 @@ from datetime import datetime
 
 from discord import Embed
 
-from alter_ego.color import Color
+from alter_ego.utils.color import Color
 
 info_color = Color(os.getenv("INFO_COLOR", "#2bc1fb"))
 warning_color = Color(os.getenv("WARNING_COLOR", "#ffe500"))
