@@ -62,7 +62,7 @@ EMOJI_IDS: dict[str, int] = {
     "KotokoUtsugi": 1579211747976552530,
     "MonacaTowa": 1579211729743778013,
     "ShuichiSaihara": 1579215595977834646,
-    "AkaneOwari": 1579215931228430529
+    "AkaneOwari": 1579215931228430529,
 }
 
 
@@ -117,7 +117,7 @@ CATEGORIES: dict[str, list[Character]] = {
         C("Gundham Tanaka", "GundhamTanaka"),
         C("Kazuichi Soda", "KazuichiSoda"),
         C("Sonia Nevermind", "SoniaNevermind"),
-        C("Ultimate Imposter", "ByakuyaTogamiFat"),
+        C("Byakuya Togami 2", "ByakuyaTogamiFat"),
     ],
     "Danganronpa V3": [
         C("Shuichi Saihara", "ShuichiSaihara"),
