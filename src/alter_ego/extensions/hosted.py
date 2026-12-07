@@ -1,7 +1,7 @@
 import logging
 import os
 import time
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 import discord
 from discord import app_commands
@@ -18,9 +18,9 @@ from alter_ego.utils.match import (
     is_ephemeral,
     load_panel,
     norm,
-    parse_when,
     render_panel,
 )
+from alter_ego.utils.time import ParseContext, ParseError, parse
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +28,29 @@ MIN_PLAYERS = int(os.getenv("MIN_PLAYERS", "16"))
 MAX_PLAYERS = int(os.getenv("MAX_PLAYERS", "22"))
 PING_COOLDOWN = int(os.getenv("PING_COOLDOWN", "60"))
 PING_OPENS_BEFORE: timedelta | None = None
-KEEP_DAYS = int(
-    os.getenv("KEEP_DAYS", "7")
-)  # panels older than this (after start) are deleted from the DB
+KEEP_DAYS = int(os.getenv("KEEP_DAYS", "7"))
+MAX_DAYS_AHEAD = int(os.getenv("MAX_DAYS_AHEAD", "30"))
+
+WHEN_CTX = ParseContext(tz=UTC, max_ahead=timedelta(days=MAX_DAYS_AHEAD))
+
+WHEN_EXAMPLES = (
+    "`2h`, `1h30`, `20:30`, `8:30 PM`, `tomorrow 9pm`, `fri at 6pm`, "
+    "`dec 10 20:30`, `9pm EST`, `8pm Europe/Berlin`"
+)
 
 
 class CategorySelect(discord.ui.Select):
+    """Dropdown of one category's characters, hiding those already taken.
+
+    Args:
+        message_id: panel the pick is for.
+        category: label shown as the placeholder.
+        names: the category's characters.
+        extra: whether the pick joins as an Extra rather than a Student.
+        uid: the player's in-game UID.
+        taken: normalized names already picked on this panel.
+    """
+
     def __init__(
         self,
         message_id: int,
@@ -64,6 +81,7 @@ class CategorySelect(discord.ui.Select):
         self.uid = uid
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        """Joins the user with the chosen character and closes the picker."""
         await finalize(
             interaction, self.message_id, self.uid, self.values[0], self.extra
         )
@@ -72,6 +90,8 @@ class CategorySelect(discord.ui.Select):
 
 
 class PickerView(discord.ui.View):
+    """One CategorySelect per category; arguments as in CategorySelect."""
+
     def __init__(self, message_id: int, extra: bool, uid: str, taken: set[str]) -> None:
         super().__init__(timeout=180)
         for category, names in CATEGORIES.items():
@@ -81,6 +101,7 @@ class PickerView(discord.ui.View):
 
 
 async def refresh_panel(bot: commands.Bot, message_id: int) -> None:
+    """Re-renders a panel from the DB, deleting the session if its message is gone."""
     data = await load_panel(message_id)
     if data is None:
         return
@@ -98,6 +119,18 @@ async def refresh_panel(bot: commands.Bot, message_id: int) -> None:
 async def finalize(
     interaction: discord.Interaction, message_id: int, uid: str, name: str, extra: bool
 ) -> None:
+    """Adds the user to the panel and replies with the outcome.
+
+    Slot limits are checked inside the transaction, and the unique
+    constraints catch a double join or a character taken at the same moment.
+
+    Args:
+        interaction: the select interaction to respond to.
+        message_id: panel being joined.
+        uid: the player's in-game UID.
+        name: chosen character.
+        extra: join as an Extra rather than a Student.
+    """
     error: str | None = None
     try:
         async with in_transaction():
@@ -140,16 +173,22 @@ async def finalize(
 
 
 async def make_picker(message_id: int, extra: bool, uid: str) -> PickerView:
-    taken = set(
-        await Participant.filter(session_id=message_id).values_list(
-            "name_key", flat=True
-        )
+    """Builds a character picker that hides characters already taken on the panel."""
+    rows = await Participant.filter(session_id=message_id).values_list(
+        "name_key", flat=True
     )
-    taken_strs: set[str] = {item[0] for item in taken}
-    return PickerView(message_id, extra, uid, taken_strs)
+    taken: set[str] = {str(key) for key in rows if key is not None}
+    return PickerView(message_id, extra, uid, taken)
 
 
 class UidModal(discord.ui.Modal):
+    """Asks for a UID, then shows the character picker.
+
+    Args:
+        message_id: panel being joined.
+        extra: join as an Extra rather than a Student.
+    """
+
     uid_input = discord.ui.TextInput(
         label="Your UID (numbers only)",
         placeholder="e.g. 318",
@@ -163,6 +202,7 @@ class UidModal(discord.ui.Modal):
         self.extra = extra
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Validates the UID (digits only, leading zeros dropped) and opens the picker."""
         value = str(self.uid_input).strip()
         if not value.isdecimal():
             await interaction.response.send_message(
@@ -180,6 +220,14 @@ class UidModal(discord.ui.Modal):
 
 
 class UidConfirmView(discord.ui.View):
+    """Yes/No check of a UID found on the user's profile.
+
+    Args:
+        message_id: panel being joined.
+        uid: the UID to confirm.
+        extra: join as an Extra rather than a Student.
+    """
+
     def __init__(self, message_id: int, uid: str, extra: bool) -> None:
         super().__init__(timeout=120)
         self.message_id = message_id
@@ -190,6 +238,7 @@ class UidConfirmView(discord.ui.View):
     async def yes(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        """Accepts the UID and opens the picker."""
         view = await make_picker(self.message_id, self.extra, self.uid)
         await interaction.response.edit_message(
             content=f"UID saved: `{self.uid}`. Now pick your character:", view=view
@@ -200,11 +249,21 @@ class UidConfirmView(discord.ui.View):
     async def no(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        """Rejects the UID and asks for it manually."""
         await interaction.response.send_modal(UidModal(self.message_id, self.extra))
         self.stop()
 
 
 async def start_join(interaction: discord.Interaction, extra: bool) -> None:
+    """Begins the join flow from a panel button.
+
+    Rejects users already on the panel or a full slot type early, then
+    confirms a UID found on the profile or asks for one.
+
+    Args:
+        interaction: the button press on the panel message.
+        extra: join as an Extra rather than a Student.
+    """
     if interaction.message is None:
         return
     message_id = interaction.message.id
@@ -243,12 +302,15 @@ async def start_join(interaction: discord.Interaction, extra: bool) -> None:
 
 
 class HostActions(discord.ui.ActionRow):
+    """Persistent panel buttons; custom IDs must stay stable across restarts."""
+
     @discord.ui.button(
         label="Join", style=discord.ButtonStyle.secondary, custom_id="host:join"
     )
     async def join(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        """Joins as a Student."""
         await start_join(interaction, extra=False)
 
     @discord.ui.button(
@@ -259,6 +321,7 @@ class HostActions(discord.ui.ActionRow):
     async def join_extra(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        """Joins as an Extra."""
         await start_join(interaction, extra=True)
 
     @discord.ui.button(
@@ -267,6 +330,7 @@ class HostActions(discord.ui.ActionRow):
     async def ping(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        """Mentions everyone who joined. Host only, rate-limited by PING_COOLDOWN."""
         if interaction.message is None:
             return
         data = await load_panel(interaction.message.id)
@@ -315,6 +379,12 @@ class HostActions(discord.ui.ActionRow):
 
 
 class HostView(discord.ui.LayoutView):
+    """Panel layout: rendered text above the action buttons.
+
+    Args:
+        text: rendered panel body.
+    """
+
     def __init__(self, text: str = "Host panel") -> None:
         super().__init__(timeout=None)
         self.add_item(
@@ -327,6 +397,8 @@ class HostView(discord.ui.LayoutView):
 
 
 class Hosted(commands.Cog):
+    """Hosting panels: the host command, persistent buttons and old-session cleanup."""
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.persistent_view = HostView()
@@ -341,6 +413,7 @@ class Hosted(commands.Cog):
 
     @tasks.loop(hours=6)
     async def purge_old(self) -> None:
+        """Deletes sessions that started more than KEEP_DAYS ago."""
         cutoff = int(time.time()) - KEEP_DAYS * 86400
         deleted = await HostSession.filter(start_ts__lt=cutoff).delete()
         if deleted:
@@ -349,7 +422,7 @@ class Hosted(commands.Cog):
     @commands.hybrid_command(name="host", description="Make a hostable selection")
     @app_commands.describe(
         players=f"Number of student slots ({MIN_PLAYERS}-{MAX_PLAYERS}), extras not included",
-        when="Start time in UTC: 2h, 30m, 20:30, 8:30 PM, or 2026-12-10 20:30",
+        when="Start time (UTC unless you add a zone): 2h, 20:30, tomorrow 9pm, fri 6pm EST",
     )
     async def host(
         self,
@@ -358,21 +431,33 @@ class Hosted(commands.Cog):
         *,
         when: str,
     ) -> None:
-        start = parse_when(when)
-        if start is None:
+        """Posts a join panel starting at ``when``.
+
+        If the parser had to guess (am/pm, roll-forward, DST), the host also
+        gets the resolved time and the assumptions so a wrong read is caught early.
+
+        Args:
+            ctx: invocation context.
+            players: student slots; extras are separate.
+            when: start time, UTC unless a zone is given.
+        """
+        try:
+            result = parse(when, WHEN_CTX)
+        except ParseError as e:
             await ctx.send(
-                "I couldn't read that time (or it's in the past).\n"
-                "Times are in **UTC**. Examples: `2h`, `1d 30m`, `20:30`, `8:30 PM`, `2026-12-10 20:30`",
+                f"I couldn't use `{discord.utils.escape_markdown(when)}`: {e}.\n"
+                f"Times are **UTC** unless you add a zone. Examples: {WHEN_EXAMPLES}",
                 ephemeral=True,
             )
             return
 
+        start_ts = int(result.when.timestamp())
         fields = {
             "channel_id": ctx.channel.id,
             "guild_id": ctx.guild.id if ctx.guild else None,
             "host_id": ctx.author.id,
             "players": players,
-            "start_ts": int(start.timestamp()),
+            "start_ts": start_ts,
         }
 
         draft = HostSession(message_id=0, **fields)
@@ -382,10 +467,24 @@ class Hosted(commands.Cog):
         )
         await HostSession.create(message_id=msg.id, **fields)
 
+        if result.notes:
+            text = (
+                f"Start set to <t:{start_ts}:F> (<t:{start_ts}:R>).\n"
+                f"-# {'; '.join(result.notes)}"
+            )
+            if ctx.interaction:
+                if ctx.interaction.response.is_done():
+                    await ctx.interaction.followup.send(text, ephemeral=True)
+                else:
+                    await ctx.interaction.response.send_message(text, ephemeral=True)
+            else:
+                await ctx.send(text, delete_after=30)
+
     @host.error
     async def host_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
+        """Turns argument and range errors into usage hints; logs anything else."""
         while (inner := getattr(error, "original", None)) is not None:
             error = inner
 
@@ -394,7 +493,8 @@ class Hosted(commands.Cog):
         if isinstance(error, commands.MissingRequiredArgument):
             await ctx.send(
                 f"`{error.param.name}` is required.\nUsage: {usage}\n"
-                f"Example: `{ctx.clean_prefix}host 16 20:30` or `{ctx.clean_prefix}host 16 2h`",
+                f"Example: `{ctx.clean_prefix}host 16 20:30` or "
+                f"`{ctx.clean_prefix}host 16 tomorrow 9pm`",
                 ephemeral=True,
             )
         elif isinstance(error, commands.RangeError):
@@ -417,4 +517,5 @@ class Hosted(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
+    """Extension entry point."""
     await bot.add_cog(Hosted(bot))
