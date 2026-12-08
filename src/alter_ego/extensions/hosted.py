@@ -877,14 +877,12 @@ class EditModal(discord.ui.Modal):
                 "user_id", flat=True
             )
             if ids:
-                user_ids = [int(row[0]) for row in ids]
-
                 await notify(
                     interaction.client,  # type: ignore[arg-type]
                     session,
                     f"The start time changed: now <t:{session.start_ts}:F> "
                     f"(<t:{session.start_ts}:R>).",
-                    user_ids,
+                    ids,
                 )
 
 
@@ -1269,13 +1267,12 @@ class Hosted(commands.Cog):
                     "user_id", flat=True
                 )
                 if ids:
-                    user_ids = [int(row[0]) for row in ids]
                     await notify(
                         self.bot,
                         session,
                         f"Reminder: starting <t:{session.start_ts}:R> "
                         f"(<t:{session.start_ts}:t>).",
-                        user_ids,
+                        ids,
                     )
 
         for session in await HostSession.filter(locked=False, start_ts__lte=now):
