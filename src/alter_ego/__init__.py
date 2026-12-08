@@ -58,6 +58,7 @@ class DiscordBot(commands.Bot):
         super().__init__(
             command_prefix=command_prefix,
             intents=discord.Intents.all(),
+            help_command=None,
         )
 
         self._watch_task: asyncio.Task | None = None

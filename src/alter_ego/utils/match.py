@@ -183,35 +183,6 @@ def find_uid(member: discord.abc.User) -> str | None:
     return None
 
 
-def parse_when(text: str) -> datetime | None:
-    text = text.strip()
-    now = datetime.now(UTC)
-
-    m = re.fullmatch(
-        r"(?:in\s+)?(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?", text.lower()
-    )
-    if m and any(m.groups()):
-        d, h, mi = (int(g) if g else 0 for g in m.groups())
-        return now + timedelta(days=d, hours=h, minutes=mi)
-
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %I:%M %p"):
-        try:
-            dt = datetime.strptime(text, fmt).replace(tzinfo=UTC)
-            return dt if dt > now else None
-        except ValueError:
-            pass
-
-    for fmt in ("%H:%M", "%I:%M %p"):
-        try:
-            t = datetime.strptime(text, fmt).time()
-        except ValueError:
-            continue
-        dt = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
-        return dt if dt > now else dt + timedelta(days=1)
-
-    return None
-
-
 def render_panel(session: HostSession, participants: list[Participant]) -> str:
     students = [p for p in participants if not p.is_extra]
     extras = [p for p in participants if p.is_extra]
