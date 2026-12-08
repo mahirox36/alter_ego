@@ -1,8 +1,10 @@
 import logging
 import time
 
+from discord.ext import commands
+
 # adjust if the hosting cog lives somewhere else
-from alter_ego.cogs.hosted import (
+from alter_ego.extensions.hosted import (
     KEEP_DAYS,
     MAX_DAYS_AHEAD,
     MAX_PLAYERS,
@@ -10,8 +12,6 @@ from alter_ego.cogs.hosted import (
     PING_COOLDOWN,
     WHEN_EXAMPLES,
 )
-from discord.ext import commands
-
 from alter_ego.utils.embeds import Info
 from alter_ego.utils.match import EXTRA_SLOTS
 
