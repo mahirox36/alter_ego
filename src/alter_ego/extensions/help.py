@@ -1,17 +1,18 @@
 import logging
 import time
 
-from discord.ext import commands
-
 # adjust if the hosting cog lives somewhere else
-from alter_ego.extensions.hosted import (
+from alter_ego.cogs.hosted import (
     KEEP_DAYS,
     MAX_DAYS_AHEAD,
     MAX_PLAYERS,
     MIN_PLAYERS,
     PING_COOLDOWN,
+    REMIND_BEFORE,
     WHEN_EXAMPLES,
 )
+from discord.ext import commands
+
 from alter_ego.utils.embeds import Info
 from alter_ego.utils.match import EXTRA_SLOTS
 
@@ -34,13 +35,18 @@ class Help(commands.Cog):
         ephemeral, so there it's a normal message.
         """
         p = ctx.clean_prefix
+        reminder = (
+            f"I ping everyone **{REMIND_BEFORE // 60} min** before the start."
+            if REMIND_BEFORE > 0
+            else "Automatic reminders are off."
+        )
 
         embed = Info(
             title="Alter Ego Help",
             description=(
                 "I run **hosting panels**: a host posts a panel with a start time, "
-                "players join with their UID and pick a character, and the host "
-                "can ping everyone when it's time to start."
+                "players join with their UID and pick a character, and I handle "
+                "reminders and the Extras line."
             ),
         )
         embed.add_field(
@@ -61,21 +67,46 @@ class Help(commands.Cog):
             name="Panel buttons",
             value=(
                 "• **Join**: join as a Student.\n"
-                "• **Join as Extra**: join as an Extra.\n"
-                f"• **Ping Everyone**: host only, mentions everyone who joined "
-                f"(once every {PING_COOLDOWN}s)."
+                "• **Join as Extra**: join the Extras, the line for Student slots.\n"
+                "• **Leave**: give up your spot.\n"
+                "• **Host Menu**: private controls for the host and moderators."
             ),
             inline=False,
         )
         embed.add_field(
-            name="How joining works",
+            name="Joining",
             value=(
                 "1. Press **Join** or **Join as Extra**.\n"
                 "2. Confirm the UID found on your profile, or type it in "
                 "(numbers only).\n"
                 "3. Pick your character. Characters already taken are hidden.\n"
-                "You can only join a panel once, and each character can only "
-                "be picked once."
+                "You can only join a panel once, each character can only be "
+                "picked once, and joining locks at the start time."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Extras",
+            value=(
+                "Extras wait in line for Student slots. When a slot opens, the "
+                "Extra who joined first moves up and gets pinged.\n"
+                "If you're an Extra, press **Join** to take an open slot (keep "
+                "your character or pick a new one) or to see your place in line."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="Host Menu",
+            value=(
+                "Only the host and people with **Manage Messages** can open it.\n"
+                "• **Edit**: change Student slots or the start time. Everyone "
+                "who joined gets pinged if the time changes.\n"
+                f"• **Ping Everyone**: mention everyone who joined "
+                f"(once every {PING_COOLDOWN}s).\n"
+                "• **Kick**: remove players. The first Extra moves up into a "
+                "freed Student slot.\n"
+                "• **Cancel Panel**: close the panel and tell everyone who joined.\n"
+                f"{reminder}"
             ),
             inline=False,
         )

@@ -11,6 +11,8 @@ class HostSession(Model):
     start_ts = fields.BigIntField()
     last_ping = fields.BigIntField(default=0)
     created_at = fields.DatetimeField(auto_now_add=True)
+    reminded = fields.BooleanField(default=False)
+    locked = fields.BooleanField(default=False)
 
     participants: fields.ReverseRelation["Participant"]
 
@@ -29,6 +31,7 @@ class Participant(Model):
     name_key = fields.CharField(max_length=50)  # normalized, for duplicate checks
     is_extra = fields.BooleanField(default=False)
     joined_at = fields.DatetimeField(auto_now_add=True)
+    queued_at = fields.IntField(null=True)
 
     class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
         table = "host_participants"

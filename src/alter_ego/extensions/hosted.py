@@ -1,7 +1,8 @@
 import logging
 import os
 import time
-from datetime import UTC, timedelta
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 
 import discord
 from discord import app_commands
@@ -14,6 +15,7 @@ from alter_ego.utils.match import (
     CATEGORIES,
     EXTRA_SLOTS,
     Character,
+    emoji_for,
     find_uid,
     is_ephemeral,
     load_panel,
@@ -30,6 +32,8 @@ PING_COOLDOWN = int(os.getenv("PING_COOLDOWN", "60"))
 PING_OPENS_BEFORE: timedelta | None = None
 KEEP_DAYS = int(os.getenv("KEEP_DAYS", "7"))
 MAX_DAYS_AHEAD = int(os.getenv("MAX_DAYS_AHEAD", "30"))
+# 0 turns the automatic reminder off
+REMIND_BEFORE = int(os.getenv("REMINDER_MINUTES", "10")) * 60
 
 WHEN_CTX = ParseContext(tz=UTC, max_ahead=timedelta(days=MAX_DAYS_AHEAD))
 
@@ -37,6 +41,53 @@ WHEN_EXAMPLES = (
     "`2h`, `1h30`, `20:30`, `8:30 PM`, `tomorrow 9pm`, `fri at 6pm`, "
     "`dec 10 20:30`, `9pm EST`, `8pm Europe/Berlin`"
 )
+
+
+def is_started(session: HostSession) -> bool:
+    """Whether the panel's start time has passed, which locks joining."""
+    return time.time() >= session.start_ts
+
+
+def already_reminded(start_ts: int) -> bool:
+    """True when a panel starts inside the reminder window, so no reminder is due."""
+    return REMIND_BEFORE <= 0 or start_ts - time.time() <= REMIND_BEFORE
+
+
+def can_manage(interaction: discord.Interaction, session: HostSession) -> bool:
+    """The host, or anyone with Manage Messages in the panel's channel."""
+    if interaction.user.id == session.host_id:
+        return True
+    return bool(interaction.guild and interaction.permissions.manage_messages)
+
+
+async def reply(
+    interaction: discord.Interaction, content: str, view: discord.ui.View | None = None
+) -> None:
+    """Edits the ephemeral message the interaction came from, or sends a new one."""
+    if is_ephemeral(interaction):
+        await interaction.response.edit_message(content=content, view=view)
+    elif view is None:
+        await interaction.response.send_message(content, ephemeral=True)
+    else:
+        await interaction.response.send_message(content, view=view, ephemeral=True)
+
+
+async def notify(
+    bot: commands.Bot, session: HostSession, text: str, user_ids: Iterable[int] = ()
+) -> None:
+    """Posts a message replying to the panel, mentioning ``user_ids``."""
+    channel = bot.get_partial_messageable(session.channel_id, guild_id=session.guild_id)
+    mentions = " ".join(f"<@{u}>" for u in user_ids)
+    try:
+        await channel.send(
+            f"{mentions}\n{text}" if mentions else text,
+            reference=channel.get_partial_message(session.message_id).to_reference(
+                fail_if_not_exists=False
+            ),
+            allowed_mentions=discord.AllowedMentions(users=True, replied_user=False),
+        )
+    except discord.HTTPException:
+        logger.warning("Couldn't post a notice for panel %d", session.message_id)
 
 
 class CategorySelect(discord.ui.Select):
@@ -49,6 +100,7 @@ class CategorySelect(discord.ui.Select):
         extra: whether the pick joins as an Extra rather than a Student.
         uid: the player's in-game UID.
         taken: normalized names already picked on this panel.
+        switch: the picker moves an existing Extra to Student instead of joining.
     """
 
     def __init__(
@@ -59,6 +111,7 @@ class CategorySelect(discord.ui.Select):
         extra: bool,
         uid: str,
         taken: set[str],
+        switch: bool = False,
     ) -> None:
         options = [
             discord.SelectOption(label=c.name, value=c.name, emoji=c.emoji)
@@ -79,12 +132,16 @@ class CategorySelect(discord.ui.Select):
         self.message_id = message_id
         self.extra = extra
         self.uid = uid
+        self.switch = switch
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        """Joins the user with the chosen character and closes the picker."""
-        await finalize(
-            interaction, self.message_id, self.uid, self.values[0], self.extra
-        )
+        """Applies the chosen character and closes the picker."""
+        if self.switch:
+            await switch_to_student(interaction, self.message_id, self.values[0])
+        else:
+            await finalize(
+                interaction, self.message_id, self.uid, self.values[0], self.extra
+            )
         if self.view:
             self.view.stop()
 
@@ -92,11 +149,18 @@ class CategorySelect(discord.ui.Select):
 class PickerView(discord.ui.View):
     """One CategorySelect per category; arguments as in CategorySelect."""
 
-    def __init__(self, message_id: int, extra: bool, uid: str, taken: set[str]) -> None:
+    def __init__(
+        self,
+        message_id: int,
+        extra: bool,
+        uid: str,
+        taken: set[str],
+        switch: bool = False,
+    ) -> None:
         super().__init__(timeout=180)
         for category, names in CATEGORIES.items():
             self.add_item(
-                CategorySelect(message_id, category, names, extra, uid, taken)
+                CategorySelect(message_id, category, names, extra, uid, taken, switch)
             )
 
 
@@ -109,11 +173,50 @@ async def refresh_panel(bot: commands.Bot, message_id: int) -> None:
     channel = bot.get_partial_messageable(session.channel_id, guild_id=session.guild_id)
     try:
         await channel.get_partial_message(message_id).edit(
-            view=HostView(render_panel(session, participants)),
+            view=HostView(render_panel(session, participants), is_started(session)),
             allowed_mentions=discord.AllowedMentions.none(),
         )
     except discord.NotFound:
         await session.delete()
+
+
+async def promote_extras(message_id: int) -> list[int]:
+    """Moves Extras into free Student slots in the order they joined.
+
+    Returns:
+        User IDs that were promoted.
+    """
+    async with in_transaction():
+        session = await HostSession.get_or_none(message_id=message_id)
+        if session is None:
+            return []
+        students = await Participant.filter(session=session, is_extra=False).count()
+        free = session.players - students
+        if free <= 0:
+            return []
+        extras = (
+            await Participant.filter(session=session, is_extra=True)
+            .order_by("id")
+            .limit(free)
+        )
+        if extras:
+            await Participant.filter(id__in=[p.id for p in extras]).update(
+                is_extra=False
+            )
+    return [p.user_id for p in extras]
+
+
+async def sync_panel(bot: commands.Bot, message_id: int) -> None:
+    """Fills free Student slots from the Extras, re-renders, and announces moves."""
+    promoted = await promote_extras(message_id)
+    await refresh_panel(bot, message_id)
+    if promoted and (session := await HostSession.get_or_none(message_id=message_id)):
+        await notify(
+            bot,
+            session,
+            "A Student slot opened, so you moved up from Extras.",
+            promoted,
+        )
 
 
 async def finalize(
@@ -137,6 +240,8 @@ async def finalize(
             session = await HostSession.get_or_none(message_id=message_id)
             if session is None:
                 error = "This panel is no longer active."
+            elif is_started(session):
+                error = "Joining is closed: this panel already started."
             else:
                 limit = EXTRA_SLOTS if extra else session.players
                 count = await Participant.filter(
@@ -159,26 +264,85 @@ async def finalize(
         )
 
     if error:
-        await interaction.response.send_message(error, ephemeral=True)
+        await reply(interaction, error)
         return
 
+    where = "as an **Extra**" if extra else "as a **Student**"
+    await reply(interaction, f"You joined {where}: **{name}** (UID `{uid}`).")
     await refresh_panel(interaction.client, message_id)  # type: ignore[arg-type]
 
-    where = "as an **Extra**" if extra else "as a **Student**"
-    text = f"You joined {where}: **{name}** (UID `{uid}`)."
-    if is_ephemeral(interaction):
-        await interaction.response.edit_message(content=text, view=None)
-    else:
-        await interaction.response.send_message(text, ephemeral=True)
+
+async def switch_to_student(
+    interaction: discord.Interaction, message_id: int, name: str | None
+) -> None:
+    """Moves an Extra into a free Student slot, optionally with a new character.
+
+    Args:
+        interaction: the button or select interaction to respond to.
+        message_id: panel the user is on.
+        name: new character, or None to keep the current one.
+    """
+    error: str | None = None
+    me: Participant | None = None
+    try:
+        async with in_transaction():
+            session = await HostSession.get_or_none(message_id=message_id)
+            me = await Participant.get_or_none(
+                session_id=message_id, user_id=interaction.user.id
+            )
+            if session is None:
+                error = "This panel is no longer active."
+            elif me is None or not me.is_extra:
+                error = "You're not an Extra on this panel anymore."
+            else:
+                students = await Participant.filter(
+                    session=session, is_extra=False
+                ).count()
+                if students >= session.players:
+                    error = (
+                        "Students just filled up. You're still an Extra and will "
+                        "move up when a slot opens."
+                    )
+                else:
+                    me.is_extra = False
+                    if name:
+                        me.name, me.name_key = name, norm(name)
+                    await me.save()
+    except IntegrityError:
+        error = "That character was just taken. Press **Join** and pick again."
+
+    if error or me is None:
+        await reply(interaction, error or "Something went wrong.")
+        return
+
+    await reply(interaction, f"You're now a **Student**: **{me.name}**.")
+    await refresh_panel(interaction.client, message_id)  # type: ignore[arg-type]
 
 
-async def make_picker(message_id: int, extra: bool, uid: str) -> PickerView:
-    """Builds a character picker that hides characters already taken on the panel."""
+async def make_picker(
+    message_id: int,
+    extra: bool,
+    uid: str,
+    *,
+    switch: bool = False,
+    keep: str | None = None,
+) -> PickerView:
+    """Builds a character picker that hides characters already taken on the panel.
+
+    Args:
+        message_id: panel the pick is for.
+        extra: join as an Extra rather than a Student.
+        uid: the player's in-game UID.
+        switch: move an existing Extra to Student instead of joining.
+        keep: the user's own current character, left pickable.
+    """
     rows = await Participant.filter(session_id=message_id).values_list(
         "name_key", flat=True
     )
     taken: set[str] = {str(key) for key in rows if key is not None}
-    return PickerView(message_id, extra, uid, taken)
+    if keep:
+        taken.discard(norm(keep))
+    return PickerView(message_id, extra, uid, taken, switch)
 
 
 class UidModal(discord.ui.Modal):
@@ -211,12 +375,10 @@ class UidModal(discord.ui.Modal):
             return
 
         value = str(int(value))
-        content = f"UID saved: `{value}`. Now pick your character:"
         view = await make_picker(self.message_id, self.extra, value)
-        if is_ephemeral(interaction):
-            await interaction.response.edit_message(content=content, view=view)
-        else:
-            await interaction.response.send_message(content, view=view, ephemeral=True)
+        await reply(
+            interaction, f"UID saved: `{value}`. Now pick your character:", view
+        )
 
 
 class UidConfirmView(discord.ui.View):
@@ -254,11 +416,113 @@ class UidConfirmView(discord.ui.View):
         self.stop()
 
 
+class SwitchOfferView(discord.ui.View):
+    """Offers an Extra an open Student slot, with their character or a new one.
+
+    Args:
+        message_id: panel the user is on.
+        name: the user's current character.
+        uid: the user's UID, carried into the picker.
+    """
+
+    def __init__(self, message_id: int, name: str, uid: str) -> None:
+        super().__init__(timeout=120)
+        self.message_id = message_id
+        self.name = name
+        self.uid = uid
+        self.keep.label = f"Keep {name}"[:80]
+
+    @discord.ui.button(label="Keep", style=discord.ButtonStyle.success)
+    async def keep(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Moves to Student with the current character."""
+        await switch_to_student(interaction, self.message_id, None)
+        self.stop()
+
+    @discord.ui.button(label="Change character", style=discord.ButtonStyle.primary)
+    async def change(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Opens the picker; the user's own character stays pickable."""
+        view = await make_picker(
+            self.message_id, False, self.uid, switch=True, keep=self.name
+        )
+        await interaction.response.edit_message(
+            content="Pick your Student character:", view=view
+        )
+        self.stop()
+
+
+class LeaveView(discord.ui.View):
+    """Confirms leaving the panel.
+
+    Args:
+        message_id: panel the user is on.
+    """
+
+    def __init__(self, message_id: int) -> None:
+        super().__init__(timeout=120)
+        self.message_id = message_id
+
+    @discord.ui.button(label="Leave", style=discord.ButtonStyle.danger)
+    async def leave(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Removes the user; a freed Student slot goes to the first Extra."""
+        deleted = await Participant.filter(
+            session_id=self.message_id, user_id=interaction.user.id
+        ).delete()
+        text = (
+            "You left the panel." if deleted else "You weren't on this panel anymore."
+        )
+        await interaction.response.edit_message(content=text, view=None)
+        await sync_panel(interaction.client, self.message_id)  # type: ignore[arg-type]
+        self.stop()
+
+    @discord.ui.button(label="Stay", style=discord.ButtonStyle.secondary)
+    async def stay(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Closes the prompt without changes."""
+        await interaction.response.edit_message(
+            content="Okay, you're staying.", view=None
+        )
+        self.stop()
+
+
+async def offer_student_slot(
+    interaction: discord.Interaction,
+    session: HostSession,
+    participants: list[Participant],
+    me: Participant,
+) -> None:
+    """Handles an Extra pressing Join: a switch offer if there's room, else their place in line."""
+    students = sum(1 for p in participants if not p.is_extra)
+    if students < session.players:
+        await interaction.response.send_message(
+            f"A Student slot is open. Join as **{me.name}**, or pick a different "
+            f"character?",
+            view=SwitchOfferView(session.message_id, me.name, me.uid),
+            ephemeral=True,
+        )
+        return
+
+    extras = [p.user_id for p in participants if p.is_extra]
+    pos = extras.index(me.user_id) + 1
+    await interaction.response.send_message(
+        f"Students are full. You're **#{pos}** in line as an Extra (**{me.name}**) "
+        f"and will move up automatically when a slot opens. Use **Leave** to exit.",
+        ephemeral=True,
+    )
+
+
 async def start_join(interaction: discord.Interaction, extra: bool) -> None:
     """Begins the join flow from a panel button.
 
-    Rejects users already on the panel or a full slot type early, then
-    confirms a UID found on the profile or asks for one.
+    Extras pressing Join get a Student slot offer or their place in line.
+    Others already on the panel, a started panel, or a full slot type are
+    rejected early; then a UID found on the profile is confirmed or asked for.
 
     Args:
         interaction: the button press on the panel message.
@@ -276,10 +540,21 @@ async def start_join(interaction: discord.Interaction, extra: bool) -> None:
         return
     session, participants = data
 
-    if any(p.user_id == interaction.user.id for p in participants):
+    if is_started(session):
         await interaction.response.send_message(
-            "You already joined this one.", ephemeral=True
+            f"Joining is closed: this panel started <t:{session.start_ts}:R>.",
+            ephemeral=True,
         )
+        return
+
+    me = next((p for p in participants if p.user_id == interaction.user.id), None)
+    if me is not None:
+        if not extra and me.is_extra:
+            await offer_student_slot(interaction, session, participants, me)
+        else:
+            await interaction.response.send_message(
+                "You already joined this one.", ephemeral=True
+            )
         return
 
     used = sum(1 for p in participants if p.is_extra == extra)
@@ -301,51 +576,305 @@ async def start_join(interaction: discord.Interaction, extra: bool) -> None:
     )
 
 
-class HostActions(discord.ui.ActionRow):
-    """Persistent panel buttons; custom IDs must stay stable across restarts."""
+async def load_for_manager(
+    interaction: discord.Interaction, message_id: int
+) -> tuple[HostSession, list[Participant]] | None:
+    """Loads the panel if the user may manage it; otherwise replies and returns None."""
+    data = await load_panel(message_id)
+    if data is None:
+        await reply(interaction, "This panel is no longer active.")
+        return None
+    if not can_manage(interaction, data[0]):
+        await reply(interaction, "Only the host or a moderator can use this.")
+        return None
+    return data
 
-    @discord.ui.button(
-        label="Join", style=discord.ButtonStyle.secondary, custom_id="host:join"
-    )
-    async def join(
+
+class EditModal(discord.ui.Modal):
+    """Form for changing Student slots and the start time.
+
+    Args:
+        session: the panel being edited.
+    """
+
+    def __init__(self, session: HostSession) -> None:
+        super().__init__(title="Edit panel")
+        self.message_id = session.message_id
+        self.old_when = datetime.fromtimestamp(session.start_ts, UTC).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        self.players_input = discord.ui.TextInput(
+            label=f"Student slots ({MIN_PLAYERS}-{MAX_PLAYERS})",
+            default=str(session.players),
+            min_length=1,
+            max_length=2,
+        )
+        self.when_input = discord.ui.TextInput(
+            label="Start time (UTC unless you add a zone)",
+            default=self.old_when,
+            placeholder="e.g. 20:30, tomorrow 9pm, fri 6pm EST",
+            max_length=60,
+        )
+        self.add_item(self.players_input)
+        self.add_item(self.when_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        """Saves the changes, pings players if the time moved, and fills new slots."""
+        raw_players = str(self.players_input).strip()
+        if not raw_players.isdecimal() or not (
+            MIN_PLAYERS <= int(raw_players) <= MAX_PLAYERS
+        ):
+            await interaction.response.send_message(
+                f"Student slots must be a number from **{MIN_PLAYERS}** to "
+                f"**{MAX_PLAYERS}**.",
+                ephemeral=True,
+            )
+            return
+        players = int(raw_players)
+
+        raw_when = str(self.when_input).strip()
+        start_ts: int | None = None
+        notes: tuple[str, ...] = ()
+        if raw_when != self.old_when:
+            try:
+                result = parse(raw_when, WHEN_CTX)
+            except ParseError as e:
+                await interaction.response.send_message(
+                    f"I couldn't use `{discord.utils.escape_markdown(raw_when)}`: {e}.\n"
+                    f"Examples: {WHEN_EXAMPLES}",
+                    ephemeral=True,
+                )
+                return
+            start_ts, notes = int(result.when.timestamp()), result.notes
+
+        error: str | None = None
+        changes: list[str] = []
+        time_moved = False
+        session: HostSession | None = None
+        async with in_transaction():
+            session = await HostSession.get_or_none(message_id=self.message_id)
+            if session is None:
+                error = "This panel is no longer active."
+            elif not can_manage(interaction, session):
+                error = "Only the host or a moderator can edit this panel."
+            else:
+                students = await Participant.filter(
+                    session=session, is_extra=False
+                ).count()
+                if players < students:
+                    error = (
+                        f"**{students}** Students already joined, so slots can't go "
+                        f"below that."
+                    )
+                else:
+                    if players != session.players:
+                        changes.append(
+                            f"Student slots: **{session.players} → {players}**"
+                        )
+                        session.players = players
+                    if start_ts is not None and start_ts != session.start_ts:
+                        changes.append(f"Start: <t:{start_ts}:F> (<t:{start_ts}:R>)")
+                        session.start_ts = start_ts
+                        session.reminded = already_reminded(start_ts)
+                        session.locked = False
+                        time_moved = True
+                    if changes:
+                        await session.save(
+                            update_fields=["players", "start_ts", "reminded", "locked"]
+                        )
+
+        if error or session is None:
+            await interaction.response.send_message(
+                error or "Something went wrong.", ephemeral=True
+            )
+            return
+        if not changes:
+            await interaction.response.send_message("Nothing changed.", ephemeral=True)
+            return
+
+        text = "Panel updated.\n" + "\n".join(changes)
+        if notes:
+            text += f"\n-# {'; '.join(notes)}"
+        await interaction.response.send_message(text, ephemeral=True)
+        await sync_panel(interaction.client, self.message_id)  # type: ignore[arg-type]
+
+        if time_moved:
+            ids = await Participant.filter(session=session).values_list(
+                "user_id", flat=True
+            )
+            if ids:
+                await notify(
+                    interaction.client,  # type: ignore[arg-type]
+                    session,
+                    f"The start time changed: now <t:{session.start_ts}:F> "
+                    f"(<t:{session.start_ts}:R>).",
+                    ids,
+                )
+
+
+class KickSelect(discord.ui.Select):
+    """Multi-select of everyone on the panel, for removal.
+
+    Args:
+        message_id: panel to remove players from.
+        participants: players currently on it.
+        guild: used to show member names when they're cached.
+    """
+
+    def __init__(
+        self,
+        message_id: int,
+        participants: list[Participant],
+        guild: discord.Guild | None,
+    ) -> None:
+        options = []
+        for p in participants[:25]:
+            member = guild.get_member(p.user_id) if guild else None
+            role = "Extra" if p.is_extra else "Student"
+            options.append(
+                discord.SelectOption(
+                    label=(member.display_name if member else p.name)[:100],
+                    value=str(p.user_id),
+                    description=f"{role} · {p.name} · UID {p.uid}"[:100],
+                    emoji=emoji_for(p.name),
+                )
+            )
+        super().__init__(
+            placeholder="Choose players to remove",
+            options=options,
+            min_values=1,
+            max_values=len(options),
+        )
+        self.message_id = message_id
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        """Removes the chosen players; freed Student slots go to the Extras."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        ids = [int(v) for v in self.values]
+        removed = await Participant.filter(
+            session_id=self.message_id, user_id__in=ids
+        ).delete()
+        await interaction.response.edit_message(
+            content=f"Removed **{removed}** player(s).", view=None
+        )
+        await sync_panel(interaction.client, self.message_id)  # type: ignore[arg-type]
+        if self.view:
+            self.view.stop()
+
+
+class CancelConfirmView(discord.ui.View):
+    """Confirms cancelling a panel.
+
+    Args:
+        message_id: panel to cancel.
+    """
+
+    def __init__(self, message_id: int) -> None:
+        super().__init__(timeout=120)
+        self.message_id = message_id
+
+    @discord.ui.button(label="Yes, cancel it", style=discord.ButtonStyle.danger)
+    async def confirm(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Joins as a Student."""
-        await start_join(interaction, extra=False)
+        """Closes the panel, tells everyone who joined, and deletes the session."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        session, participants = data
+        await interaction.response.edit_message(content="Panel cancelled.", view=None)
 
-    @discord.ui.button(
-        label="Join as Extra",
-        style=discord.ButtonStyle.secondary,
-        custom_id="host:extra",
-    )
-    async def join_extra(
+        bot: commands.Bot = interaction.client  # type: ignore[assignment]
+        channel = bot.get_partial_messageable(
+            session.channel_id, guild_id=session.guild_id
+        )
+        closed = discord.ui.LayoutView(timeout=None)
+        closed.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay(
+                    f"## Cancelled\n-# by <@{interaction.user.id}>\n\n"
+                    + render_panel(session, participants)
+                )
+            )
+        )
+        try:
+            await channel.get_partial_message(self.message_id).edit(
+                view=closed, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            logger.warning("Couldn't mark panel %d as cancelled", self.message_id)
+
+        if participants:
+            await notify(
+                bot,
+                session,
+                "This panel was cancelled.",
+                [p.user_id for p in participants],
+            )
+        await session.delete()
+        self.stop()
+
+    @discord.ui.button(label="Keep it", style=discord.ButtonStyle.secondary)
+    async def keep(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Joins as an Extra."""
-        await start_join(interaction, extra=True)
+        """Closes the prompt without changes."""
+        await interaction.response.edit_message(
+            content="Okay, the panel stays.", view=None
+        )
+        self.stop()
 
-    @discord.ui.button(
-        label="Ping Everyone", style=discord.ButtonStyle.primary, custom_id="host:ping"
+
+def host_menu_text() -> str:
+    """Explains the host menu buttons."""
+    reminder = (
+        f"I ping everyone **{REMIND_BEFORE // 60} min** before the start"
+        if REMIND_BEFORE > 0
+        else "Automatic reminders are off"
     )
+    return (
+        "## Host menu\n"
+        "-# Only you can see this. The host and moderators can use it.\n\n"
+        "**Edit**: change Student slots or the start time. If the time changes, "
+        "everyone who joined gets pinged.\n"
+        f"**Ping Everyone**: mention everyone who joined (once every {PING_COOLDOWN}s).\n"
+        "**Kick**: remove players. The first Extra moves up into a freed Student slot.\n"
+        "**Cancel Panel**: close the panel and tell everyone who joined.\n\n"
+        f"-# {reminder}, and joining locks at the start time."
+    )
+
+
+class HostMenuView(discord.ui.View):
+    """Ephemeral host controls for one panel.
+
+    Args:
+        message_id: panel the menu controls.
+    """
+
+    def __init__(self, message_id: int) -> None:
+        super().__init__(timeout=600)
+        self.message_id = message_id
+
+    @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary)
+    async def edit(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Opens the edit form."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is not None:
+            await interaction.response.send_modal(EditModal(data[0]))
+
+    @discord.ui.button(label="Ping Everyone", style=discord.ButtonStyle.primary)
     async def ping(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Mentions everyone who joined. Host only, rate-limited by PING_COOLDOWN."""
-        if interaction.message is None:
-            return
-        data = await load_panel(interaction.message.id)
+        """Mentions everyone who joined, rate-limited by PING_COOLDOWN."""
+        data = await load_for_manager(interaction, self.message_id)
         if data is None:
-            await interaction.response.send_message(
-                "This panel is no longer active.", ephemeral=True
-            )
             return
         session, participants = data
-
-        if interaction.user.id != session.host_id:
-            await interaction.response.send_message(
-                "Only the host can use this.", ephemeral=True
-            )
-            return
 
         if PING_OPENS_BEFORE is not None:
             opens = session.start_ts - int(PING_OPENS_BEFORE.total_seconds())
@@ -370,34 +899,147 @@ class HostActions(discord.ui.ActionRow):
 
         session.last_ping = int(time.time())
         await session.save(update_fields=["last_ping"])
-
-        mentions = " ".join(f"<@{p.user_id}>" for p in participants)
         await interaction.response.send_message(
-            f"{mentions}\nStarting <t:{session.start_ts}:R> (<t:{session.start_ts}:t>)",
-            allowed_mentions=discord.AllowedMentions(users=True),
+            f"Pinged **{len(participants)}** player(s).", ephemeral=True
+        )
+        await notify(
+            interaction.client,  # type: ignore[arg-type]
+            session,
+            f"Starting <t:{session.start_ts}:R> (<t:{session.start_ts}:t>)",
+            [p.user_id for p in participants],
+        )
+
+    @discord.ui.button(label="Kick", style=discord.ButtonStyle.secondary)
+    async def kick(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Shows a picker of players to remove."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        _, participants = data
+        if not participants:
+            await interaction.response.send_message(
+                "Nobody has joined yet.", ephemeral=True
+            )
+            return
+        view = discord.ui.View(timeout=180)
+        view.add_item(KickSelect(self.message_id, participants, interaction.guild))
+        await interaction.response.send_message(
+            "Who should be removed?", view=view, ephemeral=True
+        )
+
+    @discord.ui.button(label="Cancel Panel", style=discord.ButtonStyle.danger)
+    async def cancel(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Asks for confirmation before cancelling."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        await interaction.response.send_message(
+            "Cancel this panel? Everyone who joined will be told, and it can't be undone.",
+            view=CancelConfirmView(self.message_id),
+            ephemeral=True,
+        )
+
+
+class PanelActions(discord.ui.ActionRow):
+    """Persistent panel buttons; custom IDs must stay stable across restarts.
+
+    Args:
+        locked: disable the join buttons because the panel started.
+    """
+
+    def __init__(self, locked: bool = False) -> None:
+        super().__init__()
+        self.join.disabled = locked
+        self.join_extra.disabled = locked
+
+    @discord.ui.button(
+        label="Join", style=discord.ButtonStyle.secondary, custom_id="host:join"
+    )
+    async def join(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Joins as a Student, or offers an Extra an open Student slot."""
+        await start_join(interaction, extra=False)
+
+    @discord.ui.button(
+        label="Join as Extra",
+        style=discord.ButtonStyle.secondary,
+        custom_id="host:extra",
+    )
+    async def join_extra(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Joins as an Extra."""
+        await start_join(interaction, extra=True)
+
+    @discord.ui.button(
+        label="Leave", style=discord.ButtonStyle.secondary, custom_id="host:leave"
+    )
+    async def leave(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Asks the user to confirm leaving."""
+        if interaction.message is None:
+            return
+        me = await Participant.get_or_none(
+            session_id=interaction.message.id, user_id=interaction.user.id
+        )
+        if me is None:
+            await interaction.response.send_message(
+                "You're not on this panel.", ephemeral=True
+            )
+            return
+        role = "Extra" if me.is_extra else "Student"
+        await interaction.response.send_message(
+            f"Leave this panel? You'll give up your {role} spot as **{me.name}**.",
+            view=LeaveView(interaction.message.id),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(
+        label="Host Menu", style=discord.ButtonStyle.primary, custom_id="host:menu"
+    )
+    async def menu(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Opens the host controls privately. Host and moderators only."""
+        if interaction.message is None:
+            return
+        data = await load_for_manager(interaction, interaction.message.id)
+        if data is None:
+            return
+        await interaction.response.send_message(
+            host_menu_text(), view=HostMenuView(interaction.message.id), ephemeral=True
         )
 
 
 class HostView(discord.ui.LayoutView):
-    """Panel layout: rendered text above the action buttons.
+    """Panel layout: rendered text above the panel buttons.
 
     Args:
         text: rendered panel body.
+        locked: disable joining because the panel started.
     """
 
-    def __init__(self, text: str = "Host panel") -> None:
+    def __init__(self, text: str = "Host panel", locked: bool = False) -> None:
         super().__init__(timeout=None)
+        if locked:
+            text += "\n\n-# Joining is closed."
         self.add_item(
             discord.ui.Container(
                 discord.ui.TextDisplay(text),
                 discord.ui.Separator(),
-                HostActions(),
+                PanelActions(locked),
             )
         )
 
 
 class Hosted(commands.Cog):
-    """Hosting panels: the host command, persistent buttons and old-session cleanup."""
+    """Hosting panels: the host command, persistent buttons, reminders and cleanup."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -406,10 +1048,12 @@ class Hosted(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_view(self.persistent_view)
         self.purge_old.start()
+        self.tick.start()
 
     async def cog_unload(self) -> None:
         self.persistent_view.stop()
         self.purge_old.cancel()
+        self.tick.cancel()
 
     @tasks.loop(hours=6)
     async def purge_old(self) -> None:
@@ -418,6 +1062,54 @@ class Hosted(commands.Cog):
         deleted = await HostSession.filter(start_ts__lt=cutoff).delete()
         if deleted:
             logger.info("Purged %d old host sessions", deleted)
+
+    @tasks.loop(seconds=30)
+    async def tick(self) -> None:
+        """Sends due reminders and locks panels whose start time has passed."""
+        now = int(time.time())
+
+        if REMIND_BEFORE > 0:
+            due = await HostSession.filter(
+                reminded=False, start_ts__gt=now, start_ts__lte=now + REMIND_BEFORE
+            )
+            for session in due:
+                session.reminded = True
+                await session.save(update_fields=["reminded"])
+                ids = await Participant.filter(session=session).values_list(
+                    "user_id", flat=True
+                )
+                if ids:
+                    await notify(
+                        self.bot,
+                        session,
+                        f"Reminder: starting <t:{session.start_ts}:R> "
+                        f"(<t:{session.start_ts}:t>).",
+                        ids,
+                    )
+
+        for session in await HostSession.filter(locked=False, start_ts__lte=now):
+            session.locked = True
+            await session.save(update_fields=["locked"])
+            try:
+                await refresh_panel(self.bot, session.message_id)
+            except discord.HTTPException:
+                logger.warning("Couldn't lock panel %d", session.message_id)
+
+    @tick.before_loop
+    async def before_tick(self) -> None:
+        """Waits for the gateway, then redraws active panels so old buttons are replaced."""
+        await self.bot.wait_until_ready()
+        for session in await HostSession.filter(locked=False):
+            try:
+                await refresh_panel(self.bot, session.message_id)
+            except discord.HTTPException:
+                logger.warning("Couldn't redraw panel %d", session.message_id)
+
+    @tick.error
+    async def tick_error(self, error: BaseException) -> None:
+        """Logs the failure and restarts the loop so reminders keep going."""
+        logger.exception("Reminder loop failed", exc_info=error)
+        self.tick.restart()
 
     @commands.hybrid_command(name="host", description="Make a hostable selection")
     @app_commands.describe(
@@ -458,6 +1150,7 @@ class Hosted(commands.Cog):
             "host_id": ctx.author.id,
             "players": players,
             "start_ts": start_ts,
+            "reminded": already_reminded(start_ts),
         }
 
         draft = HostSession(message_id=0, **fields)
