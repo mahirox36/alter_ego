@@ -1,6 +1,5 @@
 import os
 import re
-from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
 import discord

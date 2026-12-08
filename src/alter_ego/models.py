@@ -1,5 +1,10 @@
+import os
+
+from dotenv import load_dotenv
 from tortoise import fields
 from tortoise.models import Model
+
+load_dotenv()
 
 
 class HostSession(Model):
@@ -36,3 +41,17 @@ class Participant(Model):
     class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
         table = "host_participants"
         unique_together = (("session", "user_id"), ("session", "name_key"))
+
+
+os.makedirs("data", exist_ok=True)
+TORTOISE_ORM = {
+    "connections": {
+        "default": os.getenv("DATABASE_URL", "sqlite://data/alterego.sqlite3")
+    },
+    "apps": {
+        "models": {
+            "models": ["alter_ego.models", "aerich.models"],
+            "default_connection": "default",
+        }
+    },
+}

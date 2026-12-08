@@ -6,6 +6,7 @@ readme = "README.md"
 authors = [{ name = "mahirox36", email = "ymalofi@proton.me" }]
 requires-python = ">=3.13"
 dependencies = [
+    "aerich>=0.10.1",
     "aiosqlite>=0.22.1",
     "discord-py>=2.7.1",
     "python-dotenv>=1.2.4",
@@ -21,3 +22,8 @@ alterego = "alter_ego:run"
 [build-system]
 requires = ["uv_build>=0.13.12,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.tortoise]
+tortoise_orm = "alter_ego.models.TORTOISE_ORM"
+location = "./migrations"
+src_folder = "./."

@@ -21,6 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 from tortoise import Tortoise
 
+from alter_ego.models import TORTOISE_ORM
 from alter_ego.utils.embeds import Error
 
 load_dotenv()
@@ -174,10 +175,7 @@ class DiscordBot(commands.Bot):
         """Load all extension modules with executable-aware path handling."""
         self.logger.info("Starting database loading process")
         os.makedirs("data", exist_ok=True)
-        await Tortoise.init(
-            db_url=database_url,
-            modules={"models": ["alter_ego.models"]},
-        )
+        await Tortoise.init(config=TORTOISE_ORM)
         await Tortoise.generate_schemas(safe=True)
         self.logger.info("Connected to database")
 
