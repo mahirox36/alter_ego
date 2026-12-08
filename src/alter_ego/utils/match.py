@@ -162,6 +162,15 @@ EMOJI_BY_KEY: dict[str, str] = {
     norm(c.name): c.emoji for chars in CATEGORIES.values() for c in chars if c.emoji
 }
 
+ALL_KEYS: frozenset[str] = frozenset(
+    norm(c.name) for chars in CATEGORIES.values() for c in chars
+)
+
+
+def cast_of(session: HostSession) -> set[str] | None:
+    """Returns the panel's allowed character keys, or None when everyone is allowed."""
+    return set(session.cast) if session.cast else None
+
 
 def emoji_for(name: str) -> str | None:
     """Returns the emoji markup for a character name, or None if it has none."""
@@ -196,9 +205,11 @@ def render_panel(session: HostSession, participants: list[Participant]) -> str:
     lines = [
         f"**Starts:** <t:{session.start_ts}:F> (<t:{session.start_ts}:R>)",
         f"**Host:** <@{session.host_id}>",
-        "",
-        "**X-X-STUDENTS-X-X**",
     ]
+    cast = cast_of(session)
+    if cast is not None:
+        lines.append(f"**Cast:** custom ({len(cast)} characters)")
+    lines += ["", "**X-X-STUDENTS-X-X**"]
     for i in range(session.players):
         lines.append(line(i + 1, students[i] if i < len(students) else None))
     lines += ["-------------", "**EXTRAS**"]

@@ -10,11 +10,13 @@ from discord.ext import commands, tasks
 from tortoise.exceptions import IntegrityError
 from tortoise.transactions import in_transaction
 
-from alter_ego.models import HostSession, Participant
+from alter_ego.models import HostSession, Participant, Player
 from alter_ego.utils.match import (
+    ALL_KEYS,
     CATEGORIES,
     EXTRA_SLOTS,
     Character,
+    cast_of,
     emoji_for,
     find_uid,
     is_ephemeral,
@@ -60,6 +62,23 @@ def can_manage(interaction: discord.Interaction, session: HostSession) -> bool:
     return bool(interaction.guild and interaction.permissions.manage_messages)
 
 
+def panel_link(session: HostSession) -> str:
+    """Jump link to the panel message."""
+    guild = session.guild_id or "@me"
+    return f"https://discord.com/channels/{guild}/{session.channel_id}/{session.message_id}"
+
+
+async def known_uid(user: discord.abc.User) -> str | None:
+    """Returns the user's saved UID, else one found in their names, else None."""
+    player = await Player.get_or_none(user_id=user.id)
+    return player.uid if player else find_uid(user)
+
+
+async def remember_uid(user_id: int, uid: str) -> None:
+    """Saves a confirmed UID so the next join can offer it."""
+    await Player.update_or_create(user_id=user_id, defaults={"uid": uid})
+
+
 async def reply(
     interaction: discord.Interaction, content: str, view: discord.ui.View | None = None
 ) -> None:
@@ -90,13 +109,31 @@ async def notify(
         logger.warning("Couldn't post a notice for panel %d", session.message_id)
 
 
+async def dm_or_notify(
+    bot: commands.Bot, session: HostSession, text: str, user_ids: Iterable[int]
+) -> None:
+    """DMs each user; anyone who can't be DMed is pinged under the panel instead."""
+    failed: list[int] = []
+    for user_id in user_ids:
+        try:
+            dm = await bot.create_dm(discord.Object(id=user_id))
+            await dm.send(f"{text}\n{panel_link(session)}")
+        except discord.HTTPException:
+            failed.append(user_id)
+    if failed:
+        await notify(bot, session, text, failed)
+
+
 class CategorySelect(discord.ui.Select):
-    """Dropdown of one category's characters, hiding those already taken.
+    """Dropdown of one category's characters; taken ones are listed but rejected.
+
+    Discord can't disable single options, so taken characters are marked
+    "Taken" and picking one just re-asks.
 
     Args:
         message_id: panel the pick is for.
         category: label shown as the placeholder.
-        names: the category's characters.
+        names: the category's characters allowed on this panel.
         extra: whether the pick joins as an Extra rather than a Student.
         uid: the player's in-game UID.
         taken: normalized names already picked on this panel.
@@ -113,41 +150,55 @@ class CategorySelect(discord.ui.Select):
         taken: set[str],
         switch: bool = False,
     ) -> None:
+        names = names[:25]
         options = [
-            discord.SelectOption(label=c.name, value=c.name, emoji=c.emoji)
+            discord.SelectOption(
+                label=c.name,
+                value=c.name,
+                emoji=c.emoji,
+                description="Taken" if norm(c.name) in taken else None,
+            )
             for c in names
-            if norm(c.name) not in taken
         ]
-        disabled = not options
-        if disabled:
-            options = [discord.SelectOption(label="All taken", value="none")]
-
+        all_taken = all(norm(c.name) in taken for c in names)
         super().__init__(
-            placeholder=category,
-            options=options[:25],
+            placeholder=f"{category} (all taken)" if all_taken else category,
+            options=options,
             min_values=1,
             max_values=1,
-            disabled=disabled,
+            disabled=all_taken,
         )
         self.message_id = message_id
         self.extra = extra
         self.uid = uid
+        self.taken = taken
         self.switch = switch
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        """Applies the chosen character and closes the picker."""
-        if self.switch:
-            await switch_to_student(interaction, self.message_id, self.values[0])
-        else:
-            await finalize(
-                interaction, self.message_id, self.uid, self.values[0], self.extra
+        """Applies the chosen character and closes the picker, or re-asks if taken."""
+        choice = self.values[0]
+        if norm(choice) in self.taken:
+            await interaction.response.edit_message(
+                content=f"**{choice}** is already taken. Pick someone else:",
+                view=self.view,
             )
+            return
+
+        if self.switch:
+            await switch_to_student(interaction, self.message_id, choice)
+        else:
+            await finalize(interaction, self.message_id, self.uid, choice, self.extra)
         if self.view:
             self.view.stop()
 
 
 class PickerView(discord.ui.View):
-    """One CategorySelect per category; arguments as in CategorySelect."""
+    """One CategorySelect per category that has characters in the panel's cast.
+
+    Args:
+        cast: allowed normalized names, or None for everyone.
+        Others as in CategorySelect.
+    """
 
     def __init__(
         self,
@@ -155,13 +206,18 @@ class PickerView(discord.ui.View):
         extra: bool,
         uid: str,
         taken: set[str],
+        cast: set[str] | None,
         switch: bool = False,
     ) -> None:
         super().__init__(timeout=180)
         for category, names in CATEGORIES.items():
-            self.add_item(
-                CategorySelect(message_id, category, names, extra, uid, taken, switch)
-            )
+            pool = [c for c in names if cast is None or norm(c.name) in cast]
+            if pool:
+                self.add_item(
+                    CategorySelect(
+                        message_id, category, pool, extra, uid, taken, switch
+                    )
+                )
 
 
 async def refresh_panel(bot: commands.Bot, message_id: int) -> None:
@@ -207,14 +263,15 @@ async def promote_extras(message_id: int) -> list[int]:
 
 
 async def sync_panel(bot: commands.Bot, message_id: int) -> None:
-    """Fills free Student slots from the Extras, re-renders, and announces moves."""
+    """Fills free Student slots from the Extras, re-renders, and tells who moved up."""
     promoted = await promote_extras(message_id)
     await refresh_panel(bot, message_id)
     if promoted and (session := await HostSession.get_or_none(message_id=message_id)):
-        await notify(
+        await dm_or_notify(
             bot,
             session,
-            "A Student slot opened, so you moved up from Extras.",
+            f"A Student slot opened, so you moved up from Extras. "
+            f"Starts <t:{session.start_ts}:R>.",
             promoted,
         )
 
@@ -224,8 +281,8 @@ async def finalize(
 ) -> None:
     """Adds the user to the panel and replies with the outcome.
 
-    Slot limits are checked inside the transaction, and the unique
-    constraints catch a double join or a character taken at the same moment.
+    Slot limits and the cast are checked inside the transaction, and the
+    unique constraints catch a double join or a character taken at the same moment.
 
     Args:
         interaction: the select interaction to respond to.
@@ -242,6 +299,8 @@ async def finalize(
                 error = "This panel is no longer active."
             elif is_started(session):
                 error = "Joining is closed: this panel already started."
+            elif (cast := cast_of(session)) is not None and norm(name) not in cast:
+                error = "That character isn't in this panel's cast anymore."
             else:
                 limit = EXTRA_SLOTS if extra else session.players
                 count = await Participant.filter(
@@ -290,10 +349,13 @@ async def switch_to_student(
             me = await Participant.get_or_none(
                 session_id=message_id, user_id=interaction.user.id
             )
+            cast = cast_of(session) if session else None
             if session is None:
                 error = "This panel is no longer active."
             elif me is None or not me.is_extra:
                 error = "You're not an Extra on this panel anymore."
+            elif name and cast is not None and norm(name) not in cast:
+                error = "That character isn't in this panel's cast anymore."
             else:
                 students = await Participant.filter(
                     session=session, is_extra=False
@@ -327,7 +389,7 @@ async def make_picker(
     switch: bool = False,
     keep: str | None = None,
 ) -> PickerView:
-    """Builds a character picker that hides characters already taken on the panel.
+    """Builds a character picker limited to the panel's cast, marking taken characters.
 
     Args:
         message_id: panel the pick is for.
@@ -336,13 +398,15 @@ async def make_picker(
         switch: move an existing Extra to Student instead of joining.
         keep: the user's own current character, left pickable.
     """
+    session = await HostSession.get_or_none(message_id=message_id)
     rows = await Participant.filter(session_id=message_id).values_list(
         "name_key", flat=True
     )
     taken: set[str] = {str(key) for key in rows if key is not None}
     if keep:
         taken.discard(norm(keep))
-    return PickerView(message_id, extra, uid, taken, switch)
+    cast = cast_of(session) if session else None
+    return PickerView(message_id, extra, uid, taken, cast, switch)
 
 
 class UidModal(discord.ui.Modal):
@@ -366,7 +430,7 @@ class UidModal(discord.ui.Modal):
         self.extra = extra
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        """Validates the UID (digits only, leading zeros dropped) and opens the picker."""
+        """Validates and saves the UID (digits only, leading zeros dropped), then opens the picker."""
         value = str(self.uid_input).strip()
         if not value.isdecimal():
             await interaction.response.send_message(
@@ -375,6 +439,7 @@ class UidModal(discord.ui.Modal):
             return
 
         value = str(int(value))
+        await remember_uid(interaction.user.id, value)
         view = await make_picker(self.message_id, self.extra, value)
         await reply(
             interaction, f"UID saved: `{value}`. Now pick your character:", view
@@ -382,7 +447,7 @@ class UidModal(discord.ui.Modal):
 
 
 class UidConfirmView(discord.ui.View):
-    """Yes/No check of a UID found on the user's profile.
+    """Yes/No check of a saved UID or one found on the user's profile.
 
     Args:
         message_id: panel being joined.
@@ -400,7 +465,8 @@ class UidConfirmView(discord.ui.View):
     async def yes(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Accepts the UID and opens the picker."""
+        """Accepts and saves the UID, then opens the picker."""
+        await remember_uid(interaction.user.id, self.uid)
         view = await make_picker(self.message_id, self.extra, self.uid)
         await interaction.response.edit_message(
             content=f"UID saved: `{self.uid}`. Now pick your character:", view=view
@@ -522,7 +588,7 @@ async def start_join(interaction: discord.Interaction, extra: bool) -> None:
 
     Extras pressing Join get a Student slot offer or their place in line.
     Others already on the panel, a started panel, or a full slot type are
-    rejected early; then a UID found on the profile is confirmed or asked for.
+    rejected early; then a saved or profile UID is confirmed, or asked for.
 
     Args:
         interaction: the button press on the panel message.
@@ -564,7 +630,7 @@ async def start_join(interaction: discord.Interaction, extra: bool) -> None:
         )
         return
 
-    uid = find_uid(interaction.user)
+    uid = await known_uid(interaction.user)
     if not uid:
         await interaction.response.send_modal(UidModal(message_id, extra))
         return
@@ -588,6 +654,114 @@ async def load_for_manager(
         await reply(interaction, "Only the host or a moderator can use this.")
         return None
     return data
+
+
+def cast_menu_text(session: HostSession) -> str:
+    """Explains the cast menu and how many characters are allowed."""
+    cast = cast_of(session)
+    allowed = len(ALL_KEYS) if cast is None else len(cast)
+    text = (
+        "## Cast\n"
+        "Untick characters to remove them from this panel's picker. "
+        "Changes save as soon as you close a dropdown.\n"
+        f"**{allowed}** of **{len(ALL_KEYS)}** characters allowed.\n"
+        "-# Players who already picked a removed character keep it."
+    )
+    slots = session.players + EXTRA_SLOTS
+    if allowed < slots:
+        text += (
+            f"\n\n⚠️ That's fewer characters than slots ({slots}), "
+            "so the panel can't fill."
+        )
+    return text
+
+
+async def save_cast(
+    interaction: discord.Interaction, session: HostSession, keys: set[str]
+) -> None:
+    """Stores a new cast, redraws the cast menu, and re-renders the panel."""
+    if not keys:
+        await reply(
+            interaction,
+            "Keep at least one character in the cast.\n\n" + cast_menu_text(session),
+            CastView(session),
+        )
+        return
+    session.cast = None if keys >= ALL_KEYS else sorted(keys)
+    await session.save(update_fields=["cast"])
+    await reply(interaction, cast_menu_text(session), CastView(session))
+    await refresh_panel(interaction.client, session.message_id)  # type: ignore[arg-type]
+
+
+class CastSelect(discord.ui.Select):
+    """Multi-select of one category's characters; ticked ones are allowed.
+
+    Args:
+        message_id: panel whose cast is edited.
+        category: label shown as the placeholder.
+        names: the category's characters.
+        cast: currently allowed keys, or None for everyone.
+    """
+
+    def __init__(
+        self,
+        message_id: int,
+        category: str,
+        names: list[Character],
+        cast: set[str] | None,
+    ) -> None:
+        options = [
+            discord.SelectOption(
+                label=c.name,
+                value=norm(c.name),
+                emoji=c.emoji,
+                default=cast is None or norm(c.name) in cast,
+            )
+            for c in names[:25]
+        ]
+        super().__init__(
+            placeholder=f"{category}: none allowed",
+            options=options,
+            min_values=0,
+            max_values=len(options),
+        )
+        self.message_id = message_id
+        self.keys = {o.value for o in options}
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        """Replaces this category's part of the cast with the ticked characters."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        session = data[0]
+        current = cast_of(session) or set(ALL_KEYS)
+        await save_cast(interaction, session, (current - self.keys) | set(self.values))
+
+
+class CastView(discord.ui.View):
+    """Cast editor: one CastSelect per category plus a reset button.
+
+    Args:
+        session: the panel whose cast is edited.
+    """
+
+    def __init__(self, session: HostSession) -> None:
+        super().__init__(timeout=600)
+        self.message_id = session.message_id
+        cast = cast_of(session)
+        for category, names in CATEGORIES.items():
+            self.add_item(CastSelect(session.message_id, category, names, cast))
+
+    @discord.ui.button(
+        label="Allow everyone", style=discord.ButtonStyle.secondary, row=4
+    )
+    async def reset(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Clears the custom cast."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is not None:
+            await save_cast(interaction, data[0], set(ALL_KEYS))
 
 
 class EditModal(discord.ui.Modal):
@@ -703,12 +877,14 @@ class EditModal(discord.ui.Modal):
                 "user_id", flat=True
             )
             if ids:
+                user_ids = [int(row[0]) for row in ids]
+
                 await notify(
                     interaction.client,  # type: ignore[arg-type]
                     session,
                     f"The start time changed: now <t:{session.start_ts}:F> "
                     f"(<t:{session.start_ts}:R>).",
-                    ids,
+                    user_ids,
                 )
 
 
@@ -839,6 +1015,7 @@ def host_menu_text() -> str:
         "-# Only you can see this. The host and moderators can use it.\n\n"
         "**Edit**: change Student slots or the start time. If the time changes, "
         "everyone who joined gets pinged.\n"
+        "**Cast**: choose which characters can be picked on this panel.\n"
         f"**Ping Everyone**: mention everyone who joined (once every {PING_COOLDOWN}s).\n"
         "**Kick**: remove players. The first Extra moves up into a freed Student slot.\n"
         "**Cancel Panel**: close the panel and tell everyone who joined.\n\n"
@@ -865,6 +1042,19 @@ class HostMenuView(discord.ui.View):
         data = await load_for_manager(interaction, self.message_id)
         if data is not None:
             await interaction.response.send_modal(EditModal(data[0]))
+
+    @discord.ui.button(label="Cast", style=discord.ButtonStyle.secondary)
+    async def cast(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Opens the cast editor."""
+        data = await load_for_manager(interaction, self.message_id)
+        if data is None:
+            return
+        session = data[0]
+        await interaction.response.send_message(
+            cast_menu_text(session), view=CastView(session), ephemeral=True
+        )
 
     @discord.ui.button(label="Ping Everyone", style=discord.ButtonStyle.primary)
     async def ping(
@@ -1079,12 +1269,13 @@ class Hosted(commands.Cog):
                     "user_id", flat=True
                 )
                 if ids:
+                    user_ids = [int(row[0]) for row in ids]
                     await notify(
                         self.bot,
                         session,
                         f"Reminder: starting <t:{session.start_ts}:R> "
                         f"(<t:{session.start_ts}:t>).",
-                        ids,
+                        user_ids,
                     )
 
         for session in await HostSession.filter(locked=False, start_ts__lte=now):

@@ -273,7 +273,10 @@ def _scan_duration(body: str) -> dict[str, float] | None:
     amounts: dict[str, float] = {}
     pos, last_unit = 0, None
     while pos < len(body):
-        pos = _TERM_SEP_RE.match(body, pos).end()
+        match = _TERM_SEP_RE.match(body, pos)
+        if match is None:
+            break
+        pos = match.end()
         if pos >= len(body):
             break
         m = _TERM_RE.match(body, pos)

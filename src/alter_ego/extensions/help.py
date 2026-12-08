@@ -76,9 +76,9 @@ class Help(commands.Cog):
             name="Joining",
             value=(
                 "1. Press **Join** or **Join as Extra**.\n"
-                "2. Confirm the UID found on your profile, or type it in "
+                "2. Confirm your saved UID (or the one on your profile), or type it in "
                 "(numbers only).\n"
-                "3. Pick your character. Characters already taken are hidden.\n"
+                "3. Pick your character. Characters already taken are marked and can't be picked.\n"
                 "You can only join a panel once, each character can only be "
                 "picked once, and joining locks at the start time."
             ),

@@ -18,6 +18,8 @@ class HostSession(Model):
     created_at = fields.DatetimeField(auto_now_add=True)
     reminded = fields.BooleanField(default=False)
     locked = fields.BooleanField(default=False)
+    # allowed character name_keys; None means every character
+    cast = fields.JSONField(null=True)
 
     participants: fields.ReverseRelation["Participant"]
 
@@ -41,6 +43,17 @@ class Participant(Model):
     class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
         table = "host_participants"
         unique_together = (("session", "user_id"), ("session", "name_key"))
+
+
+class Player(Model):
+    """A Discord user's last confirmed in-game UID, offered on their next join."""
+
+    user_id = fields.BigIntField(primary_key=True, generated=False)
+    uid = fields.CharField(max_length=9)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    class Meta:  # pyright: ignore[reportIncompatibleVariableOverride]
+        table = "players"
 
 
 os.makedirs("data", exist_ok=True)
