@@ -1,1 +1,3 @@
-# Discord bot for Distrust online server!
+# Discord bot That manage Hosted games
+
+built for distrust online
